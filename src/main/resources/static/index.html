@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"/>
+<title>Table Edit Service — demo</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 24px; max-width: 1100px; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .panel { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-bottom: 16px; }
+  label { display: flex; flex-direction: column; font-size: 12px; gap: 4px; }
+  input, button { font: inherit; padding: 6px 8px; }
+  input.token { width: 320px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid #8884; padding: 6px; vertical-align: top; }
+  th { text-align: left; font-size: 12px; }
+  td input { width: 100%; box-sizing: border-box; border: 0; background: transparent; }
+  td input:focus { outline: 2px solid #3b82f6; }
+  .status { font-size: 13px; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; } .muted { color: #6b7280; }
+  .log { font-family: ui-monospace, monospace; font-size: 12px; max-height: 240px; overflow: auto; border: 1px solid #8884; padding: 8px; white-space: pre-wrap; }
+  .banner { padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; display: none; }
+  .banner.conflict { display: block; background: #fef3c7; color: #92400e; }
+</style>
+</head>
+<body>
+<h1>Совместное редактирование таблицы</h1>
+
+<div class="panel">
+  <label>JWT access token
+    <input class="token" id="token" placeholder="Bearer-токен из /oauth2/token"/>
+  </label>
+  <label>Таблица (id)
+    <input id="tableId" placeholder="UUID таблицы"/>
+  </label>
+  <button id="connect">Подключиться</button>
+  <button id="disconnect">Отключиться</button>
+  <button id="create">Создать таблицу</button>
+  <span class="status muted" id="status">не подключено</span>
+</div>
+
+<div class="banner" id="conflictBanner"></div>
+<table id="grid"></table>
+<p class="muted">Правка отправляется с текущей известной версией таблицы. При конфликте показано актуальное значение.
+При разрыве порядка версий клиент заново запрашивает снапшот.</p>
+<div class="log" id="log"></div>
+
+<script>
+const el = (id) => document.getElementById(id);
+const logEl = el('log');
+let ws = null;
+// Подтверждённая версия: снапшот задаёт точку отсчёта, последовательные update двигают её вперёд.
+// Максимум увиденных версий не подходит для lastKnownVersion: между ними могут быть пропуски.
+let version = 0;
+let synced = false;
+let syncedTableId = null;
+let columns = [];
+let rows = [];
+let cells = new Map(); // key "rowId|column" -> {value, editBaseVersion, editTs, editActor, editVersion}
+let currentTableId = null;
+// Поколение подключения: поздний close или update прежнего сокета не должен менять новую таблицу.
+let connSeq = 0;
+let resyncInFlight = false;
+
+function log(line) {
+  logEl.textContent = `${new Date().toLocaleTimeString()} ${line}\n` + logEl.textContent;
+}
+function setStatus(text, cls) {
+  const s = el('status');
+  s.textContent = text;
+  s.className = 'status ' + (cls || 'muted');
+}
+const cellKey = (rowId, column) => `${rowId}|${column}`;
+
+function api(path, options = {}) {
+  const token = el('token').value.trim();
+  return fetch(path, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(options.headers || {})
+    }
+  });
+}
+
+async function createTable() {
+  try {
+    const res = await api('/api/tables', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Demo', rows: 3, columns: ['c1', 'c2', 'c3'] })
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    const snap = await res.json();
+    el('tableId').value = snap.tableId;
+    log(`создана таблица ${snap.tableId}`);
+  } catch (e) {
+    log('ошибка создания таблицы: ' + e.message);
+  }
+}
+
+function connect() {
+  const token = el('token').value.trim();
+  const tableId = el('tableId').value.trim();
+  if (!token || !tableId) { setStatus('нужны токен и id таблицы', 'bad'); return; }
+  // Закрываем прежний сокет, чтобы его колбэки не меняли состояние.
+  if (ws) {
+    ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+    try { ws.close(); } catch (e) { /* сокет уже закрыт */ }
+    ws = null;
+  }
+  currentTableId = tableId;
+  const canResume = synced && syncedTableId === tableId;
+  if (!canResume) synced = false;
+  resyncInFlight = false;
+
+  const mySeq = ++connSeq;
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const socket = new WebSocket(`${scheme}://${location.host}/ws/tables?access_token=${encodeURIComponent(token)}`);
+  ws = socket;
+  const isCurrent = () => mySeq === connSeq && ws === socket;
+
+  socket.onopen = () => {
+    if (!isCurrent()) return;
+    setStatus('подключено', 'ok');
+    // lastKnownVersion передаём только если локально есть полное непрерывное состояние.
+    send(canResume
+      ? { type: 'subscribe', tableId, lastKnownVersion: version }
+      : { type: 'subscribe', tableId });
+  };
+  socket.onclose = () => {
+    if (!isCurrent()) return;
+    setStatus('соединение закрыто', 'bad');
+    synced = false;
+    resyncInFlight = false;
+  };
+  socket.onerror = () => { if (isCurrent()) setStatus('ошибка соединения', 'bad'); };
+  socket.onmessage = (e) => {
+    if (!isCurrent()) return;
+    handle(JSON.parse(e.data));
+  };
+}
+
+function disconnect() {
+  if (ws) { ws.close(); ws = null; }
+  setStatus('не подключено');
+}
+
+function send(msg) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) { log('нет соединения'); return; }
+  ws.send(JSON.stringify(msg));
+}
+
+function applyCell(cell) {
+  if (!cell) return;
+  const key = cellKey(cell.rowId, cell.column);
+  const known = cells.get(key);
+  // Публикации от разных подов могут прийти не по порядку — берём только строго более новую версию ячейки.
+  if (known && known.editVersion >= cell.editVersion) return;
+  cells.set(key, cell);
+}
+
+function requestResync(reason, fromVersion) {
+  // Несколько кадров с разрывом не должны запускать параллельные подписки и снапшоты.
+  if (resyncInFlight) return;
+  resyncInFlight = true;
+  synced = false;
+  log(`разрыв версий (${reason}) — запрашиваю снапшот`);
+  const request = { type: 'subscribe', tableId: currentTableId };
+  if (fromVersion != null) request.lastKnownVersion = fromVersion;
+  send(request);
+}
+
+function handle(msg) {
+  switch (msg.type) {
+    case 'hello':
+      log(`hello: actor=${msg.actor}, node=${msg.nodeId}`);
+      break;
+    case 'subscribed':
+      log(`подписка на ${msg.tableId}: пропущено событий — ${msg.missedEvents}`);
+      break;
+    case 'snapshot':
+      columns = msg.columns || [];
+      rows = (msg.rows || []).slice().sort((a, b) => a.rowIndex - b.rowIndex);
+      cells = new Map();
+      for (const c of msg.cells || []) cells.set(cellKey(c.rowId, c.column), c);
+      version = msg.version;
+      synced = true;
+      resyncInFlight = false;
+      syncedTableId = msg.tableId;
+      currentTableId = msg.tableId;
+      render();
+      log(`снапшот: v${msg.version}`);
+      break;
+    case 'update':
+      if (msg.tableId !== currentTableId) break;
+      applyCell(msg.cell);
+      if (msg.version === version + 1) {
+        version = msg.version;
+      } else if (msg.version > version + 1) {
+        requestResync(`получена v${msg.version}, ожидалась v${version + 1}`, version);
+      }
+      render();
+      log(`update v${msg.version}: ${msg.cell.column} = ${JSON.stringify(msg.cell.value)} (${msg.actor})`);
+      break;
+    case 'result':
+      // Версию не двигаем: полное состояние подтверждает только снапшот/непрерывный update.
+      if (msg.applied) log(`правка применена, v${msg.version}`);
+      break;
+    case 'conflict': {
+      applyCell(msg.cell);
+      render();
+      const banner = el('conflictBanner');
+      banner.textContent = `Конфликт (${msg.reason}): правка отклонена, актуальное значение — ${JSON.stringify(msg.cell?.value)}`;
+      log(`конфликт: ${msg.reason}, v${msg.version}`);
+      break;
+    }
+    case 'error':
+      // Сервер на CLIENT_AHEAD сам присылает снапшот в этом же ответе на subscribe — повторно не запрашиваем.
+      if (msg.code === 'SNAPSHOT_TOO_LARGE') resyncInFlight = true;
+      log(`ошибка сервера: ${msg.code} ${msg.message || ''}`);
+      break;
+    case 'pong':
+      break;
+    default:
+      log('неизвестное сообщение: ' + msg.type);
+  }
+}
+
+function render() {
+  const table = el('grid');
+  table.innerHTML = '';
+  const head = document.createElement('tr');
+  const corner = document.createElement('th');
+  corner.textContent = '#';
+  head.appendChild(corner);
+  for (const column of columns) {
+    const th = document.createElement('th');
+    // Названия столбцов приходят от клиента: текст не интерпретируется как HTML.
+    th.textContent = column;
+    head.appendChild(th);
+  }
+  table.appendChild(head);
+
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    const idx = document.createElement('th');
+    idx.textContent = row.rowIndex;
+    tr.appendChild(idx);
+    for (const column of columns) {
+      const td = document.createElement('td');
+      const input = document.createElement('input');
+      input.value = cells.get(cellKey(row.rowId, column))?.value ?? '';
+      input.dataset.rowId = row.rowId;
+      input.dataset.column = column;
+      input.addEventListener('change', () => edit(input));
+      td.appendChild(input);
+      tr.appendChild(td);
+    }
+    table.appendChild(tr);
+  }
+}
+
+function edit(input) {
+  const tableId = currentTableId;
+  if (!tableId) return;
+  if (!synced) { log('нет полного состояния таблицы — дождитесь снапшота'); return; }
+  send({
+    type: 'edit',
+    editId: crypto.randomUUID(),
+    tableId,
+    rowId: input.dataset.rowId,
+    column: input.dataset.column,
+    value: input.value,
+    baseVersion: version,
+    clientTs: Date.now()
+  });
+}
+
+el('connect').addEventListener('click', connect);
+el('disconnect').addEventListener('click', disconnect);
+el('create').addEventListener('click', createTable);
+setInterval(() => { if (ws && ws.readyState === WebSocket.OPEN) send({ type: 'ping' }); }, 25000);
+</script>
+</body>
+</html>

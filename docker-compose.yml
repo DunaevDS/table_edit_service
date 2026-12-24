@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: table_edit
+      POSTGRES_USER: table_edit
+      POSTGRES_PASSWORD: table_edit
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U table_edit -d table_edit"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Два экземпляра приложения (два "пода") за одним портом хоста — демонстрация
+  # рассылки через Redis pub/sub. Подключайтесь к 8080 и 8081.
+  app-1:
+    build: .
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/table_edit
+      REDIS_HOST: redis
+      NODE_ID: pod-1
+      SPRING_PROFILES_ACTIVE: dev
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  app-2:
+    build: .
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/table_edit
+      REDIS_HOST: redis
+      NODE_ID: pod-2
+      SPRING_PROFILES_ACTIVE: dev
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
